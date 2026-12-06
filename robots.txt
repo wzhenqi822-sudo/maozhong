@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://wzhenqi822-sudo.github.io/maozhong/sitemap.xml
