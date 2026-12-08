@@ -84,7 +84,7 @@
   .pet:active{transform:scale(.96)}
   .pet.on{background:var(--ink); color:#fff; border-color:var(--ink)}
   .pet .av{font-size:14px; line-height:1}
-  .agemeta{padding:0 20px 10px; font-size:11.5px; color:var(--ink3); letter-spacing:.2px}
+  .agemeta{padding:0 20px 10px; font-size:12px; line-height:1.6; color:var(--ink3); letter-spacing:.2px}
 
   /* ---------- 卡片 ---------- */
   .card{
@@ -259,6 +259,9 @@
     font-family:inherit; background:#FDFAF6; color:var(--ink); -webkit-appearance:none;
   }
   .fm textarea{resize:none; line-height:1.6}
+  .fm input[type=number]::-webkit-outer-spin-button,
+  .fm input[type=number]::-webkit-inner-spin-button{-webkit-appearance:none; margin:0}
+  .fm input[type=number]{-moz-appearance:textfield}
   .fm input:focus,.fm select:focus,.fm textarea:focus{
     outline:none; border-color:var(--accent); background:#fff;
     box-shadow:0 0 0 3px rgba(194,85,47,.10)
@@ -404,25 +407,52 @@ var TYPES = {
 var ORDER = ["deworm_in","deworm_out","vaccine","med","weight","vet","note"];
 
 /* ---------- 存储 ---------- */
-var KEY = "petlog.v1";
-var S = loadState();
-function loadState(){
-  try{
-    var raw = localStorage.getItem(KEY);
-    if(raw){
-      var o = JSON.parse(raw);
-      if(o && Array.isArray(o.pets) && Array.isArray(o.records)){
-        if(!o.feed) o.feed = {};
-        if(!o.trans) o.trans = {};
-        if(!o.dose) o.dose = {};
-        if(!o.drugs) o.drugs = {};
-        return o;
-      }
-    }
-  }catch(e){}
-  return { pets:[], records:[], active:null, feed:{}, trans:{}, dose:{}, drugs:{} };
+/*
+  两份 key：petlog.v1 当前数据，petlog.v1.bak 是上一次成功写入前的快照。
+  关键原则：读到坏数据绝不静默返回空——返回空之后随便一次 save() 就会把原数据覆盖掉，
+  那才是真正不可逆的丢数据。这里宁可进入只读模式，也不覆盖。
+*/
+var KEY = "petlog.v1", BAK = "petlog.v1.bak";
+var READONLY = false;     // 读到坏数据时置真，阻止一切写入
+var RECOVERED = "";       // "bak" = 已从备份恢复
+function blankState(){ return { pets:[], records:[], active:null, feed:{}, trans:{}, dose:{}, drugs:{} }; }
+function normState(o){
+  if(!o || !Array.isArray(o.pets) || !Array.isArray(o.records)) return null;
+  if(!o.feed) o.feed = {};
+  if(!o.trans) o.trans = {};
+  if(!o.dose) o.dose = {};
+  if(!o.drugs) o.drugs = {};
+  return o;
 }
-function save(){ try{ localStorage.setItem(KEY, JSON.stringify(S)); }catch(e){ toast("存储失败，可能是隐私模式"); } }
+function readKey(k){ try{ return localStorage.getItem(k); }catch(e){ return null; } }
+function parseKey(k){
+  var raw = readKey(k);
+  if(!raw) return null;
+  try{ return normState(JSON.parse(raw)); }catch(e){ return null; }
+}
+function loadState(){
+  var raw = readKey(KEY);
+  if(raw){
+    var o = parseKey(KEY);
+    if(o) return o;
+    var b = parseKey(BAK);           // 当前坏了，退回备份
+    if(b){ RECOVERED = "bak"; return b; }
+    READONLY = true;                 // 都坏：只读，绝不写
+    return blankState();
+  }
+  var b2 = parseKey(BAK);            // 当前不存在（被清过），备份还在
+  if(b2){ RECOVERED = "bak"; return b2; }
+  return blankState();
+}
+var S = loadState();
+function save(){
+  if(READONLY){ toast("数据异常，已暂停写入"); return; }
+  try{
+    var cur = readKey(KEY);
+    if(cur) localStorage.setItem(BAK, cur);   // 覆盖前先留一份上一版
+    localStorage.setItem(KEY, JSON.stringify(S));
+  }catch(e){ toast("存储失败：可能是隐私模式或空间已满"); }
+}
 function uid(){ return Date.now().toString(36) + Math.random().toString(36).slice(2,7); }
 
 /* ---------- 日期 ---------- */
@@ -492,21 +522,46 @@ function latestWeight(petId){
   var ws = weights(petId);
   return ws.length ? ws[ws.length-1].weight : 0;
 }
-/* 猫龄换算：第1年≈15人岁，第2年+9，之后每年+4 */
+/* 猫龄换算：按常见兽医参考表分段插值。
+   锚点：1月≈1岁、3月≈5岁、6月≈10岁、1岁≈15岁、2岁≈24岁、7岁≈44岁、之后每年+4 */
+var CAT_HUMAN = [[0,0],[1,1],[2,3],[3,5],[4,7],[5,9],[6,10],[9,13],[12,15],[15,18],[18,20],[24,24],[36,28],[60,36],[84,44],[120,56],[180,76]];
 function catHumanYear(months){
-  var y = months / 12;
-  if(y <= 1) return Math.round(y * 15);
-  if(y < 2) return Math.round(15 + (y - 1) * 9);
-  return Math.round(24 + (y - 2) * 4);
+  if(!(months > 0)) return 0;
+  for(var i = 1; i < CAT_HUMAN.length; i++){
+    if(months <= CAT_HUMAN[i][0]){
+      var x0 = CAT_HUMAN[i-1][0], y0 = CAT_HUMAN[i-1][1];
+      var x1 = CAT_HUMAN[i][0], y1 = CAT_HUMAN[i][1];
+      return Math.round(y0 + (months - x0) * (y1 - y0) / (x1 - x0));
+    }
+  }
+  var last = CAT_HUMAN[CAT_HUMAN.length-1];
+  return Math.round(last[1] + (months - last[0]) * 4 / 12);
+}
+/* 月龄：有生日按生日算，没有生日按填的「大概几岁」算 */
+function ageMonths(p){
+  if(p.birth){
+    var m = Math.floor((today() - parseD(p.birth)) / (DAY * 30.4375));
+    if(m >= 0) return m;
+  }
+  if(p.age !== undefined && p.age !== null && p.age !== "" && !isNaN(p.age)){
+    return Math.round(Number(p.age) * 12);
+  }
+  return null;
+}
+function ageShort(mons){
+  if(mons == null) return "";
+  var y = Math.floor(mons / 12), m = mons % 12;
+  return y > 0 ? (y + "岁" + (m ? m + "个月" : "")) : (m + "个月");
 }
 function ageMeta(p){
-  if(!p.birth) return "";
-  var mons = Math.floor((today() - parseD(p.birth)) / (DAY * 30.4375));
-  if(mons < 0) return "";
-  var y = Math.floor(mons / 12), m = mons % 12;
-  var s = y > 0 ? (y + "岁" + (m ? m + "个月" : "")) : (m + "个月");
+  var mons = ageMonths(p);
+  if(mons == null) return "";
+  var guess = !p.birth && p.age !== undefined && p.age !== null && p.age !== "";
+  var line1 = ageShort(mons);
+  if(guess) line1 = "约 " + line1;
+  if(p.birth) line1 = p.birth.replace(/-/g, ".") + " 生 · " + line1;
   var stage = mons < 12 ? "幼猫" : (mons >= 84 ? "老年猫" : "成猫");
-  return s + " · " + stage + " · 相当于人 " + catHumanYear(mons) + " 岁";
+  return line1 + '<br>' + stage + ' · 相当于人 ' + catHumanYear(mons) + ' 岁';
 }
 function rerOf(w){ return 70 * Math.pow(w, 0.75); }
 function factorOf(k){
@@ -526,6 +581,129 @@ function dailyGram(petId){
     w:w, rer:rerOf(w), der:der, gram:der * 100 / kcal,
     f:f, kcal:kcal, meals:c.meals || 2, factor:c.factor
   };
+}
+/* ---------- 奶猫（未断奶）：奶粉量 ---------- */
+/* 每日奶量按体重估算，逐周上调；区间取自常用的奶猫人工喂养参考值 */
+var MILK_RATE = [
+  { max:7,   ml:14, times:9, gap:"2–3 小时", night:"3 小时" },
+  { max:14,  ml:18, times:7, gap:"3–4 小时", night:"4 小时" },
+  { max:21,  ml:21, times:6, gap:"4 小时",   night:"6 小时" },
+  { max:28,  ml:24, times:5, gap:"4–5 小时", night:"7 小时" },
+  { max:9999,ml:27, times:4, gap:"5–6 小时", night:"6–8 小时" }
+];
+function milkBand(days){
+  for(var i = 0; i < MILK_RATE.length; i++){
+    if(days <= MILK_RATE[i].max) return MILK_RATE[i];
+  }
+  return MILK_RATE[MILK_RATE.length - 1];
+}
+function milkCalc(g, days){
+  if(!(g > 0) || !(days >= 0)) return null;
+  var b = milkBand(days);
+  var perDay = g / 100 * b.ml;
+  return { perDay:perDay, perFeed:perDay / b.times, times:b.times, gap:b.gap, rate:b.ml, night:b.night };
+}
+var milkMode = "mother";
+function milkChips(){
+  return '<span class="chip ' + (milkMode === "mother" ? "on" : "") + '" onclick="setMilkMode(\'mother\')">有母猫在</span>' +
+         '<span class="chip ' + (milkMode === "hand" ? "on" : "") + '" onclick="setMilkMode(\'hand\')">没有母猫</span>' +
+         '<span class="chip ' + (milkMode === "wean" ? "on" : "") + '" onclick="setMilkMode(\'wean\')">几时断奶</span>';
+}
+function openMilk(){
+  milkMode = "mother";
+  sheet(
+    '<div class="sh"><b>奶猫怎么喂</b><button class="x" onclick="closeSheet()">×</button></div>' +
+    '<div class="fm">' +
+      '<div class="chips" id="mMode" style="margin-top:14px">' + milkChips() + '</div>' +
+      '<div id="mBody"></div>' +
+    '</div>'
+  );
+  renderMilkBody();
+}
+function setMilkMode(m){
+  milkMode = m;
+  var box = document.getElementById("mMode");
+  if(box) box.innerHTML = milkChips();
+  renderMilkBody();
+  if(m === "hand"){ setTimeout(function(){ var e = document.getElementById("mW"); if(e) e.focus(); }, 80); }
+}
+function renderMilkBody(){
+  var el = document.getElementById("mBody");
+  if(!el) return;
+  if(milkMode === "mother"){ el.innerHTML = motherBody(); return; }
+  if(milkMode === "wean"){ el.innerHTML = weanBody(); return; }
+  el.innerHTML = handBody();
+  milkGo();
+}
+function motherBody(){
+  function H(t){ return '<div style="margin-top:19px;font-weight:600;font-size:13.5px">' + t + '</div>'; }
+  return '<div class="hint" style="margin-top:16px;color:var(--ink)"><b>有母猫在，大多数情况不用人喂。</b>人要做的是看着，不是接手。</div>' +
+    '<div class="hint" style="color:#B04E33"><b>出生头 24 小时最要紧：</b>必须吃到初乳，抗体只在这段时间能被吸收，过了补不回来。母猫一直不喂，别等、别观察，立刻找人帮忙。</div>' +
+    '<div class="kv" style="margin-top:14px"><span>最靠得住的指标</span><b>每天长 7–10 克</b></div>' +
+    '<div class="hint">每天固定时间称重，涨够就是吃饱了。别靠「吃了多久」「肚子摸起来圆不圆」判断，都不准。</div>' +
+    H("这些说明它吃饱了") +
+    '<div class="hint">· 喂完肚子圆、安静睡着<br>· 每天稳定长 7–10 克<br>· 母猫舔它的屁股（在帮它排便）</div>' +
+    H("这些是要人插手的信号") +
+    '<div class="hint" style="color:#B04E33">· 一直叫、到处爬着找奶，超过 1 小时不停<br>· 体重不涨，或者往下掉<br>· 母猫躲开它、趴下压住它、叼着它到处搬地方<br>· 乳头红肿发硬、有硬块（乳腺炎）<br>· 小猫身上发凉、软塌塌抱不挺</div>' +
+    H("人真正该做的三件事") +
+    '<div class="hint">· <b>让母猫吃饱</b>：哺乳期热量是平时 2–3 倍，幼猫粮放开吃，别限量<br>· <b>保温</b>：产房 28–30℃，别对着风口<br>· <b>少围观</b>：前两周少抱少摸，母猫紧张会搬家，严重时直接弃仔</div>' +
+    H("确实要补喂的话") +
+    '<div class="hint">别直接把小猫抱走养。先把弱的那只扶到乳头上吃 10 分钟，还不够再补奶粉，补完还回母猫身边。初乳 24–48 小时内的抗体，奶粉替代不了，断掉就补不回来。</div>' +
+    '<div class="hint">必须完全人工的情况只有几种：母猫不在或已死、弃仔、剖腹产麻醉没醒、乳腺炎、一窝超过 5–6 只弱仔抢不到奶、母猫不肯带别人的崽。</div>' +
+    '<div class="hint" style="margin-bottom:4px">上面这些对不上，就点上面的「没有母猫」，按人工喂养算量。</div>';
+}
+function weanBody(){
+  function H(t){ return '<div style="margin-top:19px;font-weight:600;font-size:13.5px">' + t + '</div>'; }
+  function R(a, b){ return '<div class="kv"><span>' + a + '</span><b>' + b + '</b></div>'; }
+  return '<div class="hint" style="margin-top:16px;color:var(--ink)"><b>6–8 周断完，8 周以后不用再喂奶。</b>有母猫的话它自己会断，人基本不用管；人工喂的要按周龄加辅食，不能等到某天一刀切。</div>' +
+    H("周龄对照") +
+    '<div style="margin-top:8px">' +
+      R("0–3 周", "只喝奶") +
+      R("3–4 周", "开始试糊") +
+      R("4–5 周", "糊一半，奶一半") +
+      R("5–6 周", "泡软的粮为主") +
+      R("6–8 周", "干粮，奶可停") +
+      R("8 周以后", "不用奶") +
+    '</div>' +
+    H("为什么不能提前") +
+    '<div class="hint">4 周前消化系统没准备好，喂固体就是拉稀、胀气。这段时间奶的能量密度刚好够它长。</div>' +
+    H("为什么不能拖") +
+    '<div class="hint">4 周以后<b>同样多的奶不够了</b>——它的生长速度上去了，奶的热量撑不住，只喂奶会越长越慢。而且这时乳牙已经长出来，需要练咀嚼。</div>' +
+    H("怎么断") +
+    '<div class="hint">7–10 天过渡，别一天换完。奶粉拌幼猫粮（或断奶糕）调成泥，让它自己舔 → 逐渐减少奶、增加粮 → 泡软 → 换成干粮。断奶期间每天称重，掉秤就退回上一档。</div>' +
+    H("三个常见错误") +
+    '<div class="hint" style="color:#B04E33">· 用牛奶或人喝的羊奶代替猫用奶粉：乳糖不耐，直接拉稀<br>· 3 周就喂干粮：会呛、也消化不了<br>· 一直喂奶到 3 个月：营养跟不上，还容易养成拒食固体</div>' +
+    H("有母猫的情况") +
+    '<div class="hint">母猫一般在 6–8 周自己开始拒绝喂奶（小猫的牙弄疼它了），这是正常的，不用干预、也不用心疼。你要做的只有一件：<b>4 周左右开始放幼猫粮</b>，让小猫跟着母猫学吃。</div>';
+}
+function handBody(){
+  return '<label style="margin-top:20px">体重（克）</label><input id="mW" type="number" inputmode="decimal" placeholder="比如 120" oninput="milkGo()">' +
+    '<label>出生几天</label><input id="mD" type="number" inputmode="numeric" placeholder="比如 14" oninput="milkGo()">' +
+    '<div id="mOut"></div>' +
+    '<div class="hint" style="margin-top:16px">奶量按体重估算，第 1 周约 14 ml/100g，之后逐周上调。<b>奶粉严格按罐上比例冲，不要加浓</b>——浓了会拉稀、脱水，这是奶猫最常见的出事原因。</div>' +
+    '<div class="hint" style="color:#B04E33"><b>夜里也要喂，不能停。</b>两周以内的小猫胃很小，隔太久会低血糖：先瘫软、体温掉到 35℃ 以下，再抽搐昏迷，几小时就能死。前两周基本睡不了整觉。</div>' +
+    '<div class="hint">夜里那次能不能往后挪，看体重不看钟：每天稳定长 7–10 克才可以拉长，不涨就老实按原间隔喂。</div>' +
+    '<div class="hint">奶温 38℃ 左右，滴手腕内侧不烫为准。让小猫趴着、头略抬，别仰躺着喂，容易呛进肺里。</div>' +
+    '<div class="hint">每次喂完用温湿棉球轻擦肛门口和尿道口，帮它排尿排便，直到它自己会排。</div>' +
+    '<div class="hint" style="color:#B04E33">每天固定时间称重，正常每天长 7–10 克。连续两天不到 5 克、或者体重往下掉，不要自己加量硬灌，直接去医院。</div>' +
+    '<div class="hint">这个数字是参考量，早产、体弱、有腹泻的小猫要按兽医说的喂。</div>';
+}
+function milkGo(){
+  var g = Number((document.getElementById("mW").value || "").trim());
+  var d = Number((document.getElementById("mD").value || "").trim());
+  var el = document.getElementById("mOut");
+  if(!el) return;
+  var r = milkCalc(g, d);
+  if(!r){ el.innerHTML = ""; return; }
+  el.innerHTML =
+    '<div class="big" style="margin-top:20px"><span class="num">' + Math.round(r.perDay) + '</span>' +
+    '<span class="unit">ml / 天</span>' +
+    '<span class="delta">每次 ' + Math.round(r.perFeed) + ' ml</span></div>' +
+    '<div class="kv" style="margin-top:12px"><span>每天喂</span><b>' + r.times + ' 次</b></div>' +
+    '<div class="kv"><span>间隔</span><b>' + r.gap + '</b></div>' +
+    '<div class="kv"><span>夜里</span><b>' + (r.night === "整夜" ? "可以整夜不喂" : "也要喂 · 最长 " + r.night) + '</b></div>' +
+    '<div class="kv"><span>估算依据</span><b>' + r.rate + ' ml / 100g</b></div>' +
+    (d > 28 ? '<div class="hint" style="color:#B04E33;margin-top:12px">已经超过 4 周，该开始断奶了。点上面的「几时断奶」看每周怎么加辅食。</div>' : '');
 }
 function transOf(petId){ return S.trans[petId] || null; }
 function planOf(petId){
@@ -597,6 +775,11 @@ function screenFeed(){
     '<div class="kv"><span>体况</span><b>' + labelOfFactor(info.factor) + '</b></div>' +
     '<button class="btn ghost wide" style="margin-top:13px" onclick="openFeedCfg()">改体况 / 粮的热量</button>' +
     '</div></div>';
+
+  /* 奶猫 */
+  html += '<div class="wrap"><div class="card"><h3>奶猫（还没断奶）</h3>' +
+    '<div class="muted">有母猫在的话大多不用人喂，称体重就能判断够不够。母猫不在、或者奶不够，才要人工补喂。</div>' +
+    '<button class="btn ghost wide" onclick="openMilk()">奶猫怎么喂</button></div></div>';
 
   /* 七日换粮 */
   var plan = planOf(pet.id);
@@ -680,7 +863,7 @@ function screenDose(){
 
   html += '<div class="wrap"><div class="card"><h3>正在用的药</h3>';
   if(!ds.length){
-    html += '<div class="muted">把兽医说的那句原样抄下来，到点了提醒你。这里不算剂量——算错的代价太大。</div>';
+    html += '<div class="muted">把兽医说的那句原样抄下来，到点了提醒你。剂量照处方，这里只记次数和时间。</div>';
   }else{
     ds.forEach(function(d){
       html += '<div class="due">' +
@@ -694,7 +877,19 @@ function screenDose(){
   html += '<button class="btn ghost wide" style="margin-top:14px" onclick="openDrugAdd()">加一个药</button>';
   html += '</div></div>';
 
-  html += '<div class="wrap"><div class="card"><h3>为什么这里不算剂量</h3>' +
+  /* 驱虫药：说明书自带分档，可以照着对档，但不做 mg/kg 折算 */
+  html += '<div class="wrap"><div class="card"><h3>驱虫药：不用算，要对档</h3>' +
+    '<div class="why"><b>驱虫药本身就是分档设计的。</b>正规宠物驱虫药的说明书直接写「2–4 kg 半片、4–8 kg 一片」，厂家已经把安全余量算进去了。你要做的是找到自己那一档，不是按 mg/kg 再乘一遍。</div>' +
+    '<div class="why"><b>自己乘反而会超。</b>假设某药标注 5 mg/kg，猫 2.4 kg 算出 12 mg；而说明书 2–4 kg 那一档给的是半片、10 mg。算得更「精确」，结果越过了这一档的设计上限。</div>' +
+    '<div class="why"><b>先看月龄。</b>多数体内驱虫药要求 6–8 周龄以上。幼猫肝肾没长好，体重够了也不一定能用，看说明书上那行小字。</div>' +
+    '<div class="why"><b>再看体重。</b>多数要求 1–2 kg 以上。差 0.2 kg，可能就是「能用」和「不能用」的区别。</div>' +
+    '<div class="why"><b>确认是猫用的。</b>犬用驱虫药常含氯菊酯，对猫是剧毒，舔一口就可能抽搐。猫狗的药不能混着给。</div>' +
+    '<div class="why"><b>查成分有没有重复。</b>体内外同驱、或者换了牌子，成分可能撞上（比如都含吡喹酮）。叠着给等于过量。</div>' +
+    '<div class="hint" style="color:#B04E33"><b>秤不准，比算错更常见。</b>家用秤误差能到 ±0.3 kg，而 2 kg 上下就是「半片」和「一片」的分界。抱猫上人体秤、再减自己的体重，称两次取平均，误差能压到 0.1 kg 左右。</div>' +
+    '<div class="hint"><b>也别自己打折。</b>怕过量就减半，虫没驱干净，还容易耐药。该给多少给多少。</div>' +
+    '</div></div>';
+
+  html += '<div class="wrap"><div class="card"><h3>处方药为什么不在这里算</h3>' +
     '<div class="why"><b>算剂量是兽医的事，不是计算器的事。</b>同样是 4.5 kg 的猫，肾功能、脱水程度、是否同时在用别的药，' +
     '都会改变实际用量。按体重乘出来的数字看着精确，对两只猫可能一个安全、一个中毒。</div>' +
     '<div class="why"><b>片剂切不准。</b>1/8 片在厨房里切不出来，真实误差常在三成以上。' +
@@ -1086,24 +1281,16 @@ function screenLog(){
 function screenMe(){
   var html = '<div class="hd"><h1>我的</h1><span class="tiny">v1.0</span></div><div class="wrap">';
 
-  html += '<div class="card" style="margin-bottom:16px;padding-bottom:13px"><h3>刻意没做的四件事</h3>' +
-    '<div class="facts">' +
-      '<div class="fact"><b>不要求注册</b><span>不要验证码，不用等短信</span></div>' +
-      '<div class="fact"><b>宠物不限只数</b><span>加第二只不收费</span></div>' +
-      '<div class="fact"><b>记录不夹广告</b><span>看自己的数据不用先看广告</span></div>' +
-      '<div class="fact"><b>数据能带走</b><span>一键导出，也能导进日历</span></div>' +
-    '</div>' +
-    '<div class="hint">这四条不是宣传，是同类 App 1 星评论里被骂得最多的四件事。</div>' +
-    '</div>';
-
   html += '<h3 class="sec">毛孩子</h3>';
   html += '<div class="list" style="margin-bottom:16px">';
   if(!S.pets.length){
     html += '<div class="li" onclick="openPet()"><span class="ico">' + ico("plus") + '</span>添加一只<span class="r">' + ico("chevron") + '</span></div>';
   }else{
     S.pets.forEach(function(p){
+      var at = ageShort(ageMonths(p));
       html += '<div class="li" onclick="openPet(\'' + p.id + '\')"><span class="ico" style="font-size:15px">' + (p.avatar||"🐾") + '</span>' +
-        esc(p.name) + '<span class="r">' + ico("chevron") + '</span></div>';
+        esc(p.name) + (at ? ' <span style="color:var(--ink3);font-size:12px">' + at + '</span>' : '') +
+        '<span class="r">' + ico("chevron") + '</span></div>';
     });
     html += '<div class="li" onclick="openPet()"><span class="ico">' + ico("plus") + '</span>再添加一只<span class="r">' + ico("chevron") + '</span></div>';
   }
@@ -1115,15 +1302,76 @@ function screenMe(){
     '<div class="li" onclick="exportJSON()"><span class="ico">' + ico("download") + '</span>导出备份文件<span class="r">' + ico("chevron") + '</span></div>' +
     '<div class="li" onclick="document.getElementById(\'imp\').click()"><span class="ico">' + ico("upload") + '</span>导入备份<span class="r">' + ico("chevron") + '</span></div>' +
     '<div class="li" onclick="makeCard()"><span class="ico">' + ico("image") + '</span>生成分享卡<span class="r">' + ico("chevron") + '</span></div>' +
+    '<div class="li" onclick="dataCheck()"><span class="ico">' + ico("shield") + '</span>数据体检 / 恢复<span class="r">' + ico("chevron") + '</span></div>' +
     '</div>';
 
   html += '<h3 class="sec">其它</h3>';
   html += '<div class="list" style="margin-bottom:16px">' +
+    '<div class="li" onclick="openAbout()"><span class="ico">' + ico("note") + '</span>关于 / 免责说明<span class="r">' + ico("chevron") + '</span></div>' +
     '<div class="li" onclick="wipe()"><span class="ico">' + ico("trash") + '</span>清空所有数据<span class="r">' + ico("chevron") + '</span></div>' +
     '</div>';
 
-  html += '<div class="foot">所有记录保存在本机浏览器<br>不上传服务器 · 不需要账号 · 无广告<br>建议每周导出一次备份</div></div>';
+  html += '<div class="foot">所有记录保存在本机浏览器<br>不上传服务器 · 不需要账号 · 无广告<br>非兽医诊疗建议 · 异常请就医<br>建议每周导出一次备份</div></div>';
   return html + '<input type="file" id="imp" accept="application/json" style="display:none" onchange="importJSON(this)">';
+}
+
+/* ---------- 数据体检 ---------- */
+function kbOf(str){
+  if(!str) return "0 B";
+  var n = str.length;
+  try{ n = new Blob([str]).size; }catch(e){}
+  return n < 1024 ? n + " B" : (n / 1024).toFixed(1) + " KB";
+}
+function dataCheck(){
+  var raw = readKey(KEY), bak = readKey(BAK);
+  function R(a, b){ return '<div class="kv"><span>' + a + '</span><b>' + b + '</b></div>'; }
+  var st = READONLY ? "异常 · 已暂停写入" : (RECOVERED ? "已从备份恢复" : "正常");
+  sheet(
+    '<div class="sh"><b>数据体检</b><button class="x" onclick="closeSheet()">×</button></div>' +
+    '<div class="fm">' +
+      '<div style="margin-top:16px">' +
+      R("宠物", S.pets.length + " 只") +
+      R("记录", S.records.length + " 条") +
+      R("当前地址", location.protocol === "file:" ? "本地文件" : location.host) +
+      R("当前数据", kbOf(raw)) +
+      R("上次备份", bak ? kbOf(bak) : "还没有") +
+      R("状态", st) +
+      '</div>' +
+      '<div class="hint" style="margin-top:18px">数据只存在<b>这个网址</b>下。换浏览器、或者换成另一条链接打开，都是另一份空数据——看起来像丢了，其实在原处。从今天起固定用一条。</div>' +
+      (bak ? '<button class="btn ghost wide" style="margin-top:16px" onclick="restoreBak()">用备份覆盖当前</button>' : '') +
+      '<button class="btn ghost wide" style="margin-top:10px" onclick="exportJSON()">导出当前数据</button>' +
+      '<div class="hint">导出的 JSON 是明文，存到网盘或发给自己，浏览器清了也能导回来。</div>' +
+    '</div>'
+  );
+}
+function openAbout(){
+  function H(t){ return '<div style="margin-top:19px;font-weight:600;font-size:13.5px">' + t + '</div>'; }
+  sheet(
+    '<div class="sh"><b>关于「毛重」</b><button class="x" onclick="closeSheet()">×</button></div>' +
+    '<div class="fm">' +
+      '<div class="hint" style="margin-top:16px">v1.0 · 单文件网页 · 断网也能用</div>' +
+      H("它做什么") +
+      '<div class="hint">按体重算猫每天吃多少克、换粮怎么按比例混、奶猫喂多少奶、驱虫药该对哪一档。全部在浏览器里算完，不上传。</div>' +
+      H("它不做什么") +
+      '<div class="hint" style="color:#B04E33"><b>不做诊断，不开药，不替代兽医。</b>页面里的数字是通用参考值，按健康的成年猫设定。肾病、糖尿病、心脏病、胰腺炎、怀孕、正在服药、术后恢复的，一律按兽医给的方案，不要用这里的数。</div>' +
+      H("数据存在哪") +
+      '<div class="hint">存在你这台设备的浏览器里。不上传、没有账号、没有统计代码，页面不请求任何外部资源。</div>' +
+      '<div class="hint" style="color:#B04E33">清除浏览器数据、无痕模式、iOS Safari 连续 7 天没打开，都可能让数据消失。想留住就定期导出 JSON。</div>' +
+      H("数字从哪来") +
+      '<div class="hint">· 每日热量：RER = 70 × 体重kg^0.75，再乘体况系数<br>· 猫龄换算：1 岁≈人 15 岁、2 岁≈24 岁，之后每年约 4 岁<br>· 奶猫奶量：第 1 周约 14 ml/100g，逐周上调到 27 ml/100g</div>' +
+      '<div class="hint">这些都是区间参考值，不同资料会有出入，不构成诊疗建议。</div>' +
+      H("出问题找谁") +
+      '<div class="hint">宠物有异常，直接去医院。这个页面帮不上急救，也判断不了病情。</div>' +
+      '<div class="hint" style="margin-bottom:4px">意见或报错：GitHub 仓库 wzhenqi822-sudo/maozhong 提 issue。</div>' +
+    '</div>'
+  );
+}
+function restoreBak(){
+  var b = parseKey(BAK);
+  if(!b){ toast("没有可用的备份"); return; }
+  if(!confirm("用备份覆盖当前数据？当前的会被替换。")) return;
+  try{ localStorage.setItem(KEY, readKey(BAK)); }catch(e){ toast("写入失败"); return; }
+  location.reload();
 }
 
 /* ---------- 路由 ---------- */
@@ -1142,11 +1390,21 @@ function go(t){
 }
 function render(){
   var el = document.getElementById("screen");
-  if(TAB === "home") el.innerHTML = screenHome();
-  else if(TAB === "feed") el.innerHTML = screenFeed();
-  else if(TAB === "dose") el.innerHTML = screenDose();
-  else if(TAB === "log") el.innerHTML = screenLog();
-  else el.innerHTML = screenMe();
+  var warn = "";
+  if(READONLY){
+    warn = '<div class="wrap" style="padding-top:12px"><div class="card" style="border-left:3px solid #B04E33">' +
+      '<div class="why"><b>已暂停写入，保护原有数据。</b>本机存的数据读不出来，现在不会保存任何改动，以免把原数据覆盖掉。到「我的 → 数据体检」处理。</div></div></div>';
+  }else if(RECOVERED){
+    warn = '<div class="wrap" style="padding-top:12px"><div class="card" style="border-left:3px solid #C2552F">' +
+      '<div class="why"><b>已从备份恢复。</b>主数据读取失败，当前显示的是上一次的备份。建议立刻导出一次。</div></div></div>';
+  }
+  var body;
+  if(TAB === "home") body = screenHome();
+  else if(TAB === "feed") body = screenFeed();
+  else if(TAB === "dose") body = screenDose();
+  else if(TAB === "log") body = screenLog();
+  else body = screenMe();
+  el.innerHTML = warn + body;
   updShade();
 }
 /* 底部渐变：没滚到底时提示下面还有内容 */
@@ -1188,7 +1446,9 @@ function openPet(id){
       '<label>头像</label><div class="chips avs" id="avs">' + av + '</div>' +
       '<label>名字</label><input id="pName" placeholder="比如：咪咪" value="' + (p?esc(p.name):"") + '" maxlength="12">' +
       '<label>品种（可不填）</label><input id="pBreed" placeholder="比如：英短" value="' + (p?(p.breed||""):"") + '" maxlength="16">' +
-      '<label>生日（可不填）</label><input id="pBirth" type="date" value="' + (p?(p.birth||""):"") + '">' +
+      '<label>生日（知道就填）</label><input id="pBirth" type="date" value="' + (p?(p.birth||""):"") + '">' +
+      '<label>或填大概几岁（不知道生日用）</label><input id="pAge" type="number" inputmode="decimal" min="0" max="30" step="0.5" placeholder="比如 3" value="' + (p && p.age !== undefined && p.age !== null && p.age !== "" ? p.age : "") + '">' +
+      '<div class="hint" style="margin-top:2px">填了生日就按生日算，这项可留空。</div>' +
       '<div class="hint" style="margin-top:12px">' + (p ? "删除会同时删除它的所有记录" : "可以添加多只，全部免费") + '</div>' +
       '<div style="display:flex;gap:9px;margin-top:18px">' +
         (p ? '<button class="btn ghost" style="flex:0 0 90px;color:#B04E33" onclick="delPet(\'' + p.id + '\')">删除</button>' : '') +
@@ -1208,10 +1468,13 @@ function savePet(id){
   var avatar = avEl ? avEl.textContent : "🐱";
   var breed = (document.getElementById("pBreed").value || "").trim();
   var birth = document.getElementById("pBirth").value || "";
+  var ageRaw = (document.getElementById("pAge").value || "").trim();
+  var age = ageRaw === "" ? null : Number(ageRaw);
+  if(age === null || isNaN(age)) { age = null; } else { age = Math.max(0, Math.min(30, age)); }
   if(id){
-    S.pets.forEach(function(p){ if(p.id===id){ p.name=name; p.avatar=avatar; p.breed=breed; p.birth=birth; } });
+    S.pets.forEach(function(p){ if(p.id===id){ p.name=name; p.avatar=avatar; p.breed=breed; p.birth=birth; p.age=age; } });
   }else{
-    var np = { id:uid(), name:name, avatar:avatar, breed:breed, birth:birth };
+    var np = { id:uid(), name:name, avatar:avatar, breed:breed, birth:birth, age:age };
     S.pets.push(np); S.active = np.id;
   }
   save(); closeSheet(); render(); toast("已保存");
@@ -1312,7 +1575,7 @@ function download(name, text, mime){
   setTimeout(function(){ URL.revokeObjectURL(a.href); a.remove(); }, 800);
 }
 function exportJSON(){
-  download("毛孩子记录备份_" + fmtD(today()) + ".json", JSON.stringify(S, null, 2), "application/json");
+  download("毛重备份_" + fmtD(today()) + ".json", JSON.stringify(S, null, 2), "application/json");
   toast("已导出，请存好");
 }
 function importJSON(input){
@@ -1491,7 +1754,9 @@ function toast(msg){
 function wipe(){
   if(!confirm("清空所有宠物和记录？此操作不可撤销。")) return;
   if(!confirm("再确认一次：所有数据会被删除。")) return;
-  S = { pets:[], records:[], active:null, feed:{}, trans:{} };
+  S = blankState();
+  try{ localStorage.removeItem(BAK); }catch(e){}
+  READONLY = false; RECOVERED = "";
   save(); go("home"); toast("已清空");
 }
 
